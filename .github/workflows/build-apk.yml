@@ -25,10 +25,10 @@ jobs:
         with:
           channel: stable
 
-      - name: Extract Pump Live V5 project
+      - name: Extract Pump Live V6 project
         run: |
           rm -rf pump_live_flutter
-          unzip -o pump_live_android_v5.zip
+          unzip -o pump_live_android_v6.zip
 
       - name: Create Android project files
         working-directory: pump_live_flutter
@@ -125,6 +125,10 @@ jobs:
           }
           KOTLIN
 
+      - name: Analyze app code
+        working-directory: pump_live_flutter
+        run: flutter analyze --no-fatal-infos lib/main.dart
+
       - name: Build APK
         working-directory: pump_live_flutter
         run: flutter build apk --release
@@ -132,5 +136,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Pump-Live-V5-APK
+          name: Pump-Live-V6-APK
           path: pump_live_flutter/build/app/outputs/flutter-apk/app-release.apk

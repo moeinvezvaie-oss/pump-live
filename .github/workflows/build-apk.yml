@@ -4,7 +4,11 @@ on:
   push:
     branches:
       - main
+      - pump-live-v7-profile
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -25,10 +29,10 @@ jobs:
         with:
           channel: stable
 
-      - name: Extract Pump Live V6 project
+      - name: Extract Pump Live V7 project
         run: |
           rm -rf pump_live_flutter
-          unzip -o pump_live_android_v6.zip
+          unzip -o pump_live_android_v7.zip
 
       - name: Create Android project files
         working-directory: pump_live_flutter
@@ -36,26 +40,51 @@ jobs:
           flutter create . --platforms=android
           flutter pub get
 
-      - name: Add Android permissions
+      - name: Configure Android manifest and unsigned release
         working-directory: pump_live_flutter
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import xml.etree.ElementTree as ET
 
-          p = Path("android/app/src/main/AndroidManifest.xml")
-          s = p.read_text()
+          android = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", android)
 
-          perms = '''<uses-permission android:name="android.permission.INTERNET" />
-          <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-          <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />'''
+          def attr(name):
+              return f"{{{android}}}{name}"
 
-          if 'ACCESS_FINE_LOCATION' not in s:
-              s = s.replace(
-                  '<manifest xmlns:android="http://schemas.android.com/apk/res/android">',
-                  '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    ' + perms
-              )
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          tree = ET.parse(manifest)
+          root = tree.getroot()
+          for permission in ("INTERNET", "ACCESS_FINE_LOCATION", "ACCESS_COARSE_LOCATION"):
+              name = f"android.permission.{permission}"
+              if not any(item.get(attr("name")) == name for item in root.findall("uses-permission")):
+                  ET.SubElement(root, "uses-permission", {attr("name"): name})
 
-          p.write_text(s)
+          app = root.find("application")
+          app.set(attr("allowBackup"), "false")
+          activity = app.find("activity")
+          filters = ET.SubElement(activity, "intent-filter")
+          ET.SubElement(filters, "action", {attr("name"): "android.intent.action.VIEW"})
+          for category in ("DEFAULT", "BROWSABLE"):
+              ET.SubElement(filters, "category", {attr("name"): f"android.intent.category.{category}"})
+          ET.SubElement(filters, "data", {
+              attr("scheme"): "com.pumplive.app",
+              attr("host"): "account",
+              attr("path"): "/auth",
+          })
+          ET.SubElement(activity, "meta-data", {
+              attr("name"): "flutter_deeplinking_enabled",
+              attr("value"): "false",
+          })
+          tree.write(manifest, encoding="unicode")
+
+          gradle_file = Path("android/app/build.gradle.kts")
+          build_config = gradle_file.read_text()
+          default_debug_signature = 'signingConfig = signingConfigs.getByName("debug")'
+          if build_config.count(default_debug_signature) != 1:
+              raise SystemExit("Expected the Flutter template's debug-signing line")
+          gradle_file.write_text(build_config.replace(default_debug_signature, "signingConfig = null"))
           PY
 
       - name: Add native Android navigation chooser
@@ -127,14 +156,62 @@ jobs:
 
       - name: Analyze app code
         working-directory: pump_live_flutter
-        run: flutter analyze --no-fatal-infos lib/main.dart
+        run: flutter analyze --no-fatal-infos lib
 
       - name: Build APK
         working-directory: pump_live_flutter
         run: flutter build apk --release
 
-      - name: Upload APK
+      - name: Collect unsigned APK
+        working-directory: pump_live_flutter
+        run: |
+          test -f build/app/outputs/flutter-apk/app-release.apk
+          cp build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/Pump-Live-V7-unsigned.apk"
+
+      - name: Upload unsigned APK
         uses: actions/upload-artifact@v4
         with:
-          name: Pump-Live-V6-APK
-          path: pump_live_flutter/build/app/outputs/flutter-apk/app-release.apk
+          name: Pump-Live-V7-Unsigned
+          path: ${{ runner.temp }}/Pump-Live-V7-unsigned.apk
+
+
+  signing-tools:
+    runs-on: windows-latest
+    steps:
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Package official local signing tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = Join-Path $env:RUNNER_TEMP 'android-signing-tools'
+          New-Item -ItemType Directory -Path $bundle | Out-Null
+          $jre = Join-Path $bundle 'jre'
+          & (Join-Path $env:JAVA_HOME 'bin/jlink.exe') --add-modules java.base,java.logging,jdk.crypto.ec,jdk.zipfs --strip-debug --no-header-files --no-man-pages --compress=2 --output $jre
+          if ($LASTEXITCODE -ne 0) { throw 'jlink failed' }
+
+          $sdkPath = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+          $signer = Get-ChildItem (Join-Path $sdkPath 'build-tools') -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'lib/apksigner.jar' } |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+          if (-not $signer) { throw 'Android SDK apksigner was not found' }
+          Copy-Item -LiteralPath $signer -Destination (Join-Path $bundle 'apksigner.jar')
+          $java = Join-Path $jre 'bin/java.exe'
+          & $java -jar (Join-Path $bundle 'apksigner.jar') version
+          if ($LASTEXITCODE -ne 0) { throw 'apksigner failed its version check' }
+          & $java sun.security.tools.keytool.Main -help
+          if ($LASTEXITCODE -ne 0) { throw 'keytool failed its version check' }
+
+      - name: Upload local signing tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pump-Live-Android-Signing-Tools
+          path: ${{ runner.temp }}/android-signing-tools/
+          retention-days: 3

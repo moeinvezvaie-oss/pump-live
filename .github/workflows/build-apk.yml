@@ -158,6 +158,10 @@ jobs:
         working-directory: pump_live_flutter
         run: flutter analyze --no-fatal-infos lib
 
+      - name: Test account callbacks
+        working-directory: pump_live_flutter
+        run: flutter test test/account_callback_test.dart
+
       - name: Build APK
         working-directory: pump_live_flutter
         run: flutter build apk --release
